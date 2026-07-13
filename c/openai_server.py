@@ -332,9 +332,22 @@ def generation_options(body, limit):
     return maximum, float(temperature), float(top_p)
 
 
-def read_engine_turn(stream, sentinel, on_bytes):
+def read_engine_turn(stream, sentinel, on_bytes, should_cancel=None, poll_interval=0.2):
+    """Read one engine turn up to `sentinel`. If `should_cancel` is given, the
+    blocking read is done in bounded slices via select() so a disconnected
+    client is noticed instead of blocking until the (possibly hours-long)
+    engine turn finishes on its own. Raises ClientCancelled if should_cancel()
+    ever returns True; the caller (Engine.generate) is responsible for tearing
+    down and respawning the engine subprocess in that case."""
     pending = b""
+    fd = should_cancel and stream.fileno()
     while True:
+        if should_cancel is not None:
+            ready, _, _ = select.select([fd], [], [], poll_interval)
+            if not ready:
+                if should_cancel():
+                    raise ClientCancelled()
+                continue
         byte = stream.read(1)
         if byte == b"":
             raise RuntimeError("colibri engine exited unexpectedly")
@@ -363,17 +376,47 @@ def read_engine_turn(stream, sentinel, on_bytes):
 
 class Engine:
     def __init__(self, executable, model, cap=8, max_tokens=1024, env=None, kv_slots=1):
-        child_env = dict(env or os.environ, SNAP=str(model), SERVE="1", NGEN=str(max_tokens),
-                         KV_SLOTS=str(kv_slots))
+        self._executable = executable
+        self._model = model
+        self._cap = cap
+        self._max_tokens = max_tokens
+        self._env = env
+        self.kv_slots = kv_slots
+        self.lock = threading.Lock()
+        self._spawn()
+
+    def _spawn(self):
+        """(Re)launch the engine subprocess and wait for its READY handshake.
+        Shared by __init__ and cancellation-triggered respawn so both paths
+        bring up an identically-configured process."""
+        child_env = dict(self._env or os.environ, SNAP=str(self._model), SERVE="1",
+                         NGEN=str(self._max_tokens), KV_SLOTS=str(self.kv_slots))
         self.process = subprocess.Popen(
-            [str(executable), str(cap)], env=child_env, stdin=subprocess.PIPE,
+            [str(self._executable), str(self._cap)], env=child_env, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, bufsize=0,
         )
-        self.lock = threading.Lock()
-        self.kv_slots = kv_slots
         read_engine_turn(self.process.stdout, READY, lambda _: None)
 
-    def generate(self, prompt, max_tokens, temperature, top_p, on_text, cache_slot=0):
+    def _respawn_locked(self):
+        """Caller must hold self.lock. The engine protocol has no in-band abort
+        (glm is single-threaded and blocks a PROMPT until stop-token/max_tokens),
+        so recovering from a cancelled generation means killing the subprocess
+        outright and bringing up a fresh one before releasing the lock -- this
+        keeps every later request from wedging behind an abandoned generation."""
+        try:
+            self.process.kill()
+            self.process.wait(timeout=10)
+        except Exception:
+            pass
+        try:
+            self._spawn()
+        except Exception as exc:
+            # Surface clearly rather than silently leaving self.process pointed
+            # at a dead handle: the next generate() call's poll() check would
+            # otherwise be the only signal, well after the fact.
+            raise RuntimeError(f"colibri engine failed to respawn after cancellation: {exc}") from exc
+
+    def generate(self, prompt, max_tokens, temperature, top_p, on_text, cache_slot=0, should_cancel=None):
         if isinstance(cache_slot, bool) or not isinstance(cache_slot, int) or not 0 <= cache_slot < self.kv_slots:
             raise APIError(400, "Invalid cache slot.", "cache_slot")
         payload = prompt.encode("utf-8")
@@ -393,7 +436,11 @@ class Engine:
                       f"{top_p:.8g} {cache_slot}\n").encode()
             self.process.stdin.write(header + payload + b"\n")
             self.process.stdin.flush()
-            stats = read_engine_turn(self.process.stdout, END, decode)
+            try:
+                stats = read_engine_turn(self.process.stdout, END, decode, should_cancel=should_cancel)
+            except ClientCancelled:
+                self._respawn_locked()
+                raise
             tail = decoder.decode(b"", final=True)
             if tail:
                 on_text(tail)
@@ -564,7 +611,8 @@ class APIHandler(BaseHTTPRequestHandler):
             if not stream:
                 output = []
                 stats = self.server.engine.generate(
-                    prompt, maximum, temperature, top_p, output.append, cache_slot)
+                    prompt, maximum, temperature, top_p, output.append, cache_slot,
+                    should_cancel=self.client_disconnected)
                 text = "".join(output)
                 length_finish = "length" if stats["length_limited"] else "stop"
                 if chat and tools:
@@ -670,7 +718,8 @@ class APIHandler(BaseHTTPRequestHandler):
                         emit(sp["buf"][:flush])
                         sp["buf"] = sp["buf"][flush:]
                 stats = self.server.engine.generate(
-                    prompt, maximum, temperature, top_p, emit_tools, cache_slot)
+                    prompt, maximum, temperature, top_p, emit_tools, cache_slot,
+                    should_cancel=self.client_disconnected)
                 if not sp["tool"] and sp["buf"]:
                     emit(sp["buf"])                     # no tool call happened: flush held tail
                 _content, calls = parse_tool_calls("".join(raw), tools)
@@ -686,7 +735,8 @@ class APIHandler(BaseHTTPRequestHandler):
                         sys.stderr.write(chunk); sys.stderr.flush()
                     emit(chunk)
                 stats = self.server.engine.generate(
-                    prompt, maximum, temperature, top_p, emit_plain, cache_slot)
+                    prompt, maximum, temperature, top_p, emit_plain, cache_slot,
+                    should_cancel=self.client_disconnected)
                 finish = "length" if stats["length_limited"] else "stop"
             ka_stop.set()                          # generation done: stop the keepalive pump
             ka_thread.join(timeout=2)
